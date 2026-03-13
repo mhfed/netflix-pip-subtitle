@@ -1,64 +1,90 @@
 // Netflix PiP with Subtitles — Content Script
 // Uses the Document Picture-in-Picture API (Chrome 116+)
+// Includes event bridging so Netflix controls work inside the PiP window.
 
 let pipWindow = null;
+let originalParent = null;
+let nextSibling = null;
 
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((request) => {
   if (request.action === "toggle_pip") {
-    togglePiP();
+    if (pipWindow) {
+      pipWindow.close();
+    } else {
+      startPiP();
+    }
   }
 });
 
-async function togglePiP() {
-  // If PiP is already open, close it
-  if (documentPictureInPicture.window) {
-    documentPictureInPicture.window.close();
-    return;
-  }
-
-  const video = document.querySelector("video");
-  if (!video) {
-    alert("Không tìm thấy video Netflix nào!");
-    return;
-  }
-
+async function startPiP() {
   if (!("documentPictureInPicture" in window)) {
     alert(
-      "Trình duyệt không hỗ trợ Document Picture-in-Picture API. Cần Chrome 116+ hoặc Edge 116+."
+      "Trình duyệt không hỗ trợ Document Picture-in-Picture API.\nCần Chrome 116+ hoặc Edge 116+."
     );
     return;
   }
 
-  // Find the player container that holds both video and subtitles
-  const playerContainer = video.closest(".watch-video");
-  if (!playerContainer) {
-    alert("Không tìm thấy container Netflix player!");
+  const playerContainer = document.querySelector(".watch-video");
+  const video = document.querySelector("video");
+
+  if (!playerContainer || !video) {
+    alert("Hãy mở một bộ phim trước khi bật PiP nhé!");
     return;
   }
 
-  // Remember the original parent so we can restore later
-  const originalParent = playerContainer.parentElement;
-  const originalNextSibling = playerContainer.nextElementSibling;
+  // Save original position for restoration on PiP close
+  originalParent = playerContainer.parentElement;
+  nextSibling = playerContainer.nextSibling;
 
   try {
-    pipWindow = await documentPictureInPicture.requestWindow({
+    pipWindow = await window.documentPictureInPicture.requestWindow({
       width: Math.round(video.clientWidth / 1.5),
       height: Math.round(video.clientHeight / 1.5),
     });
 
-    // Clone stylesheets from the main page to the PiP window
-    cloneStyles(document, pipWindow.document);
+    // Copy all stylesheets so the UI renders correctly in PiP
+    copyStyles(pipWindow);
 
-    // Add custom styles for proper PiP layout
-    const pipStyle = pipWindow.document.createElement("style");
-    pipStyle.textContent = `
-      * {
-        margin: 0;
-        padding: 0;
-      }
+    // Move the player (video + subtitles + controls) into the PiP window
+    pipWindow.document.body.append(playerContainer);
+
+    // --- EVENT BRIDGE ---
+    // Netflix attaches event listeners on the main window/document via delegation.
+    // Events inside the PiP window never reach those listeners, so we proxy them back.
+    const bridgedEvents = ["click", "mousedown", "mouseup", "keydown", "keyup"];
+    bridgedEvents.forEach((eventType) => {
+      pipWindow.addEventListener(
+        eventType,
+        (event) => {
+          // Re-dispatch a cloned event on the main window
+          const proxiedEvent = new event.constructor(event.type, event);
+          window.dispatchEvent(proxiedEvent);
+
+          // For keyboard events, also dispatch directly on the video element
+          // so Space (pause), arrow keys (seek), etc. work
+          if (eventType === "keydown" || eventType === "keyup") {
+            video.dispatchEvent(
+              new KeyboardEvent(event.type, {
+                key: event.key,
+                code: event.code,
+                keyCode: event.keyCode,
+                which: event.which,
+                bubbles: true,
+              })
+            );
+          }
+        },
+        { capture: true }
+      );
+    });
+
+    // PiP-specific layout styles
+    const style = pipWindow.document.createElement("style");
+    style.textContent = `
       body {
-        overflow: hidden;
+        margin: 0;
         background: #000;
+        overflow: hidden;
       }
       .watch-video {
         width: 100vw !important;
@@ -70,7 +96,12 @@ async function togglePiP() {
         height: 100% !important;
         object-fit: contain !important;
       }
-      /* Ensure subtitle layer stays visible and positioned correctly */
+      /* Keep Netflix player controls interactive */
+      .back-container,
+      .nf-player-controls-template {
+        pointer-events: auto !important;
+      }
+      /* Subtitles: always visible, positioned at bottom */
       .player-timedtext {
         position: absolute !important;
         bottom: 0 !important;
@@ -80,48 +111,45 @@ async function togglePiP() {
         pointer-events: none !important;
       }
     `;
-    pipWindow.document.head.appendChild(pipStyle);
+    pipWindow.document.head.append(style);
 
-    // Move the player container into the PiP window
-    pipWindow.document.body.appendChild(playerContainer);
-
-    // When PiP window is closed, restore everything
+    // Restore player to original position when PiP window closes
     pipWindow.addEventListener("pagehide", () => {
       if (originalParent) {
-        if (originalNextSibling) {
-          originalParent.insertBefore(playerContainer, originalNextSibling);
+        if (nextSibling) {
+          originalParent.insertBefore(playerContainer, nextSibling);
         } else {
-          originalParent.appendChild(playerContainer);
+          originalParent.append(playerContainer);
         }
       }
       pipWindow = null;
     });
   } catch (err) {
-    console.error("Lỗi khi mở PiP:", err);
+    console.error("PiP Error:", err);
     alert("Lỗi khi mở PiP: " + err.message);
   }
 }
 
 /**
- * Clone all stylesheets from the source document to the target document.
- * Handles both same-origin (inline copy) and cross-origin (link element) sheets.
+ * Clone all stylesheets from the main page into the PiP window.
+ * Same-origin sheets are inlined; cross-origin sheets are linked.
  */
-function cloneStyles(sourceDoc, targetDoc) {
-  [...sourceDoc.styleSheets].forEach((styleSheet) => {
+function copyStyles(targetWindow) {
+  Array.from(document.styleSheets).forEach((styleSheet) => {
     try {
-      const cssRules = [...styleSheet.cssRules]
+      const cssRules = Array.from(styleSheet.cssRules)
         .map((rule) => rule.cssText)
         .join("\n");
-      const style = targetDoc.createElement("style");
-      style.textContent = cssRules;
-      targetDoc.head.appendChild(style);
+      const styleEl = targetWindow.document.createElement("style");
+      styleEl.textContent = cssRules;
+      targetWindow.document.head.appendChild(styleEl);
     } catch (e) {
       // Cross-origin stylesheet — link it instead
       if (styleSheet.href) {
-        const link = targetDoc.createElement("link");
-        link.rel = "stylesheet";
-        link.href = styleSheet.href;
-        targetDoc.head.appendChild(link);
+        const linkEl = targetWindow.document.createElement("link");
+        linkEl.rel = "stylesheet";
+        linkEl.href = styleSheet.href;
+        targetWindow.document.head.appendChild(linkEl);
       }
     }
   });
